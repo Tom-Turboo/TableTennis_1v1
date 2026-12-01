@@ -2,6 +2,20 @@
 
 This template should help get you started developing with Svelte and TypeScript in Vite.
 
+## Online multiplayer setup
+
+Online matches use Supabase anonymous sign-in and private Realtime channels. To configure them:
+
+1. Copy `.env.example` to `.env.local` and replace `VITE_SUPABASE_PUBLISHABLE_KEY` with the project's publishable key from Supabase. Never put a secret or `service_role` key in this frontend.
+2. In Supabase, enable anonymous sign-ins under **Authentication → Providers**.
+3. Run `supabase/migrations/20261130081930_add_multiplayer_rooms.sql` in the Supabase SQL Editor.
+4. In **Realtime → Settings**, turn off **Allow public access** so room channels require their membership policies.
+5. Run `npm run dev`, choose **Online**, and create a room to share its code.
+
+For GitHub Pages, add the same `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` values as repository Actions variables so the build can connect to Supabase. A publishable key is intended for browser use; access is controlled by the database and Realtime policies.
+
+The room host's browser runs the game simulation and broadcasts state; the other browser sends paddle input. This is suitable for casual play, but is not cheat-proof server-authoritative gameplay.
+
 ## Recommended IDE Setup
 
 [VS Code](https://code.visualstudio.com/) + [Svelte](https://marketplace.visualstudio.com/items?itemName=svelte.svelte-vscode).

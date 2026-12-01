@@ -1,6 +1,21 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { supabase, type MatchResult } from './supabase'
+  import type { RealtimeChannel } from '@supabase/supabase-js'
+  import {
+    broadcastRoomEvent,
+    createRoom,
+    ensureUserId,
+    generateRoomCode,
+    joinRoom,
+    leaveRoom,
+    removeRoomChannel,
+    startRoom,
+    subscribeToRoom,
+    type GameRoom,
+    type RoomPresence,
+    type RoomRole,
+  } from './multiplayer'
+  import { requireSupabase, supabase, type MatchResult } from './supabase'
 
   // ── Constants ──────────────────────────────────────
   const CANVAS_W = 900
@@ -77,6 +92,26 @@
     size: number
   }
 
+  interface OnlineInput {
+    player_id: string
+    x: number
+    y: number
+    mouse_y?: number
+  }
+
+  interface GameSnapshot {
+    gameState: 'playing' | 'gameover'
+    scores: [number, number]
+    rallyCount: number
+    maxRally: number
+    winner: number
+    servingDirection: number
+    serveDelay: number
+    ball: Pick<Ball, 'x' | 'y' | 'vx' | 'vy' | 'radius' | 'trail'>
+    paddles: Array<Pick<Paddle, 'x' | 'y' | 'vx' | 'vy' | 'w' | 'h' | 'squash'>>
+    gadgets: Array<Pick<Gadget, 'type' | 'x' | 'y' | 'radius' | 'life' | 'maxLife' | 'bob'>>
+  }
+
   // ── Reactive state (template-facing) ───────────────
   let gameState = $state<'menu' | 'playing' | 'gameover' | 'leaderboard'>('menu')
   let scores = $state<[number, number]>([0, 0])
@@ -92,8 +127,28 @@
   let saveError = $state('')
   let leaderboard = $state<MatchResult[]>([])
   let loadingLeaderboard = $state(false)
-  let gameMode = $state<'2p' | 'bot'>('2p')
+  let leaderboardError = $state('')
+  let gameMode = $state<'2p' | 'bot' | 'online'>('2p')
   let botDifficulty = $state<'easy' | 'medium' | 'hard'>('medium')
+  let multiplayerRoom = $state<GameRoom | null>(null)
+  let multiplayerRole = $state<RoomRole | null>(null)
+  let multiplayerUserId = ''
+  let roomCodeToJoin = $state('')
+  let multiplayerBusy = $state(false)
+  let multiplayerError = $state('')
+  let multiplayerMessage = $state('')
+  let opponentConnected = $state(false)
+  let hostDisplayName = $state('')
+  let guestDisplayName = $state('')
+  let multiplayerChannel: RealtimeChannel | null = null
+  let remoteInput: Omit<OnlineInput, 'player_id'> & { receivedAt: number } = {
+    x: 0,
+    y: 0,
+    receivedAt: 0,
+  }
+  let lastInputSentAt = 0
+  let lastSnapshotSentAt = 0
+  let lastNetworkErrorAt = 0
 
   // ── Local storage persistence ──────────────────────
   const STORAGE_KEY = 'table-tennis-1v1'
@@ -113,7 +168,7 @@
 
   function saveState() {
     const data: SavedState = {
-      gameState,
+      gameState: gameState === 'leaderboard' ? 'menu' : gameState,
       scores: [...scores] as [number, number],
       rallyCount,
       winner,
@@ -121,7 +176,7 @@
       rightMouseMode,
       servingDirection,
       maxRally,
-      gameMode,
+      gameMode: gameMode === 'bot' ? 'bot' : '2p',
       botDifficulty,
     }
     try {
@@ -163,41 +218,53 @@
     servingDirection
     gameMode
     botDifficulty
-    if (initialized) saveState()
+    if (initialized && gameMode !== 'online') saveState()
   })
 
   // ── Supabase stats ─────────────────────────────────
+  function getErrorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error)
+  }
+
   async function saveMatchResult() {
     if (matchSaved || savingMatch) return
+    if (gameMode === 'online' && multiplayerRole !== 'host') return
     const name = playerName.trim() || 'Anonymous'
     savingMatch = true
     saveError = ''
-    const { error } = await supabase.from('match_results').insert({
-      player_name: name.slice(0, 24),
-      winner,
-      left_score: scores[0],
-      right_score: scores[1],
-      longest_rally: maxRally,
-    })
-    savingMatch = false
-    if (error) {
-      saveError = 'Could not save score. Please try again.'
-    } else {
+    try {
+      const { error } = await requireSupabase().from('match_results').insert({
+        player_name: name.slice(0, 24),
+        winner,
+        left_score: scores[0],
+        right_score: scores[1],
+        longest_rally: maxRally,
+      })
+      if (error) throw error
       matchSaved = true
       await loadLeaderboard()
+    } catch (error) {
+      saveError = `Could not save score: ${getErrorMessage(error)}`
+    } finally {
+      savingMatch = false
     }
   }
 
   async function loadLeaderboard() {
     loadingLeaderboard = true
-    const { data, error } = await supabase
-      .from('match_results')
-      .select('player_name, winner, left_score, right_score, longest_rally, created_at')
-      .order('created_at', { ascending: false })
-      .limit(10)
-    loadingLeaderboard = false
-    if (!error && data) {
+    leaderboardError = ''
+    try {
+      const { data, error } = await requireSupabase()
+        .from('match_results')
+        .select('player_name, winner, left_score, right_score, longest_rally, created_at')
+        .order('created_at', { ascending: false })
+        .limit(10)
+      if (error) throw error
       leaderboard = data as MatchResult[]
+    } catch (error) {
+      leaderboardError = getErrorMessage(error)
+    } finally {
+      loadingLeaderboard = false
     }
   }
 
@@ -227,6 +294,337 @@
   const GIANT_PADDLE_H = 180
   let curveTimer = 0
   const CURVE_DURATION = 240
+
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null
+  }
+
+  function isFiniteNumber(value: unknown): value is number {
+    return typeof value === 'number' && Number.isFinite(value)
+  }
+
+  function hasFiniteNumbers(value: unknown, keys: string[]): value is Record<string, number> {
+    return isRecord(value) && keys.every((key) => isFiniteNumber(value[key]))
+  }
+
+  function isGameSnapshot(value: unknown): value is GameSnapshot {
+    if (!isRecord(value) || (value.gameState !== 'playing' && value.gameState !== 'gameover')) return false
+    if (!Array.isArray(value.scores) || value.scores.length !== 2 || !value.scores.every(isFiniteNumber)) return false
+    if (!Array.isArray(value.paddles) || value.paddles.length !== 2) return false
+    if (!value.paddles.every((paddle) => hasFiniteNumbers(paddle, ['x', 'y', 'vx', 'vy', 'w', 'h', 'squash']))) return false
+    if (!Array.isArray(value.gadgets) || value.gadgets.length > 2) return false
+    if (!value.gadgets.every((gadget) =>
+      isRecord(gadget)
+      && (gadget.type === 'speed' || gadget.type === 'giant' || gadget.type === 'curve')
+      && hasFiniteNumbers(gadget, ['x', 'y', 'radius', 'life', 'maxLife', 'bob'])
+    )) return false
+    if (
+      !hasFiniteNumbers(value.ball, ['x', 'y', 'vx', 'vy', 'radius'])
+      || !Array.isArray(value.ball.trail)
+      || !value.ball.trail.every((point) => hasFiniteNumbers(point, ['x', 'y']))
+      || !isFiniteNumber(value.rallyCount)
+      || !isFiniteNumber(value.maxRally)
+      || !isFiniteNumber(value.winner)
+      || !isFiniteNumber(value.servingDirection)
+      || !isFiniteNumber(value.serveDelay)
+    ) return false
+    return true
+  }
+
+  function getGameSnapshot(): GameSnapshot {
+    return {
+      gameState: gameState === 'gameover' ? 'gameover' : 'playing',
+      scores: [scores[0], scores[1]],
+      rallyCount,
+      maxRally,
+      winner,
+      servingDirection,
+      serveDelay,
+      ball: {
+        x: ball.x,
+        y: ball.y,
+        vx: ball.vx,
+        vy: ball.vy,
+        radius: ball.radius,
+        trail: ball.trail.map((point) => ({ x: point.x, y: point.y })),
+      },
+      paddles: paddles.map(({ x, y, vx, vy, w, h, squash }) => ({ x, y, vx, vy, w, h, squash })),
+      gadgets: gadgets.map(({ type, x, y, radius, life, maxLife, bob }) => ({
+        type,
+        x,
+        y,
+        radius,
+        life,
+        maxLife,
+        bob,
+      })),
+    }
+  }
+
+  function applyGameSnapshot(snapshot: GameSnapshot) {
+    scores = [snapshot.scores[0], snapshot.scores[1]]
+    rallyCount = snapshot.rallyCount
+    maxRally = snapshot.maxRally
+    winner = snapshot.winner
+    servingDirection = snapshot.servingDirection
+    serveDelay = snapshot.serveDelay
+
+    ball.x = snapshot.ball.x
+    ball.y = snapshot.ball.y
+    ball.vx = snapshot.ball.vx
+    ball.vy = snapshot.ball.vy
+    ball.radius = snapshot.ball.radius
+    ball.trail = snapshot.ball.trail.map((point) => ({ x: point.x, y: point.y }))
+
+    for (let i = 0; i < paddles.length; i++) {
+      Object.assign(paddles[i], snapshot.paddles[i])
+    }
+    gadgets = snapshot.gadgets.map((gadget) => ({ ...gadget, spawnTime: Date.now() }))
+    gameState = snapshot.gameState
+  }
+
+  function reportNetworkError(error: unknown) {
+    const now = Date.now()
+    if (now - lastNetworkErrorAt < 2000) return
+    lastNetworkErrorAt = now
+    multiplayerError = `Multiplayer connection error: ${getErrorMessage(error)}`
+  }
+
+  function handleRoomInput(payload: unknown) {
+    if (
+      multiplayerRole !== 'host'
+      || !isRecord(payload)
+      || payload.player_id !== multiplayerRoom?.guest_id
+      || !isFiniteNumber(payload.x)
+      || !isFiniteNumber(payload.y)
+      || Math.abs(payload.x) > 1
+      || Math.abs(payload.y) > 1
+      || (payload.mouse_y !== undefined && !isFiniteNumber(payload.mouse_y))
+    ) return
+
+    remoteInput = {
+      x: payload.x,
+      y: payload.y,
+      receivedAt: Date.now(),
+      ...(isFiniteNumber(payload.mouse_y) ? { mouse_y: payload.mouse_y } : {}),
+    }
+  }
+
+  function handleRoomStart(payload: unknown) {
+    if (
+      multiplayerRole !== 'guest'
+      || !isRecord(payload)
+      || payload.player_id !== multiplayerRoom?.host_id
+      || !isGameSnapshot(payload.snapshot)
+    ) return
+
+    applyGameSnapshot(payload.snapshot)
+    multiplayerMessage = 'Match started'
+  }
+
+  function handleRoomState(payload: unknown) {
+    if (
+      multiplayerRole !== 'guest'
+      || !isRecord(payload)
+      || payload.player_id !== multiplayerRoom?.host_id
+      || !isGameSnapshot(payload.snapshot)
+    ) return
+
+    applyGameSnapshot(payload.snapshot)
+  }
+
+  function handlePresenceChange(users: RoomPresence[]) {
+    if (!multiplayerUserId || !multiplayerRoom || !multiplayerRole) return
+    const self = users.find((user) => user.user_id === multiplayerUserId)
+    const otherUser = users.find((user) => user.user_id !== multiplayerUserId)
+
+    if (multiplayerRole === 'host') {
+      if (self) hostDisplayName = self.display_name
+      if (otherUser) {
+        multiplayerRoom = { ...multiplayerRoom, guest_id: otherUser.user_id }
+        guestDisplayName = otherUser.display_name
+      }
+    } else {
+      if (self) guestDisplayName = self.display_name
+      const host = users.find((user) => user.user_id === multiplayerRoom?.host_id)
+      if (host) hostDisplayName = host.display_name
+    }
+
+    const expectedOpponentId = multiplayerRole === 'host'
+      ? multiplayerRoom.guest_id
+      : multiplayerRoom.host_id
+    opponentConnected = !!expectedOpponentId && users.some((user) => user.user_id === expectedOpponentId)
+
+    if (!opponentConnected && multiplayerRole === 'host') {
+      remoteInput = { x: 0, y: 0, receivedAt: 0 }
+    }
+    multiplayerMessage = opponentConnected ? 'Opponent connected' : 'Waiting for opponent to connect'
+  }
+
+  function connectToRoom(room: GameRoom, userId: string, role: RoomRole) {
+    const displayName = playerName.trim().slice(0, 24) || (role === 'host' ? 'Host' : 'Guest')
+    if (!playerName.trim()) playerName = displayName
+    multiplayerRoom = room
+    multiplayerUserId = userId
+    multiplayerRole = role
+    hostDisplayName = role === 'host' ? displayName : 'Host'
+    guestDisplayName = role === 'guest' ? displayName : ''
+    gameMode = 'online'
+    opponentConnected = false
+    multiplayerError = ''
+    multiplayerMessage = 'Connecting to room...'
+    remoteInput = { x: 0, y: 0, receivedAt: 0 }
+
+    multiplayerChannel = subscribeToRoom(room, userId, displayName, {
+      onInput: handleRoomInput,
+      onStart: handleRoomStart,
+      onState: handleRoomState,
+      onPresenceChange: handlePresenceChange,
+      onStatus: (status, error) => {
+        if (status === 'SUBSCRIBED') {
+          multiplayerError = ''
+          multiplayerMessage = 'Connected to room'
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'PRESENCE_ERROR') {
+          opponentConnected = false
+          reportNetworkError(error ?? new Error(status))
+        }
+      },
+    })
+  }
+
+  function isRoomCodeCollision(error: unknown): boolean {
+    return isRecord(error) && error.code === '23505'
+  }
+
+  async function createOnlineRoom() {
+    if (multiplayerBusy) return
+    multiplayerBusy = true
+    multiplayerError = ''
+    try {
+      const userId = await ensureUserId()
+      let room: GameRoom | null = null
+      let lastError: unknown = null
+
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          room = await createRoom(generateRoomCode())
+          break
+        } catch (error) {
+          if (!isRoomCodeCollision(error)) throw error
+          lastError = error
+        }
+      }
+
+      if (!room) throw lastError ?? new Error('Could not generate an available room code.')
+      connectToRoom(room, userId, 'host')
+    } catch (error) {
+      multiplayerError = getErrorMessage(error)
+    } finally {
+      multiplayerBusy = false
+    }
+  }
+
+  async function joinOnlineRoom() {
+    if (multiplayerBusy) return
+    multiplayerBusy = true
+    multiplayerError = ''
+    try {
+      const code = roomCodeToJoin.trim().toUpperCase()
+      if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code)) {
+        throw new Error('Enter the 8-character room code.')
+      }
+
+      const userId = await ensureUserId()
+      const room = await joinRoom(code)
+      if (room.host_id === userId) {
+        throw new Error('You created this room. Join it from another browser or device.')
+      }
+      connectToRoom(room, userId, 'guest')
+      roomCodeToJoin = code
+    } catch (error) {
+      multiplayerError = getErrorMessage(error)
+    } finally {
+      multiplayerBusy = false
+    }
+  }
+
+  async function leaveOnlineRoom() {
+    if (multiplayerBusy) return
+    multiplayerBusy = true
+    const room = multiplayerRoom
+    const channel = multiplayerChannel
+    const errors: string[] = []
+
+    if (channel) {
+      try {
+        await removeRoomChannel(channel)
+      } catch (error) {
+        errors.push(getErrorMessage(error))
+      }
+    }
+    if (room) {
+      try {
+        await leaveRoom(room.id)
+      } catch (error) {
+        errors.push(getErrorMessage(error))
+      }
+    }
+
+    multiplayerChannel = null
+    multiplayerRoom = null
+    multiplayerRole = null
+    multiplayerUserId = ''
+    opponentConnected = false
+    multiplayerMessage = ''
+    multiplayerError = errors.length ? errors.join('; ') : ''
+    gameMode = '2p'
+    gameState = 'menu'
+    multiplayerBusy = false
+  }
+
+  function createOnlineInput(): OnlineInput {
+    const x = Number(keys.has('arrowright')) - Number(keys.has('arrowleft'))
+    const y = Number(keys.has('arrowdown')) - Number(keys.has('arrowup'))
+    const input: OnlineInput = { player_id: multiplayerUserId, x, y }
+    if (rightMouseMode && mouseInside) input.mouse_y = mouseY
+    return input
+  }
+
+  function sendOnlineInput(force = false) {
+    if (gameState !== 'playing' || multiplayerRole !== 'guest' || !multiplayerChannel) return
+    const now = Date.now()
+    if (!force && now - lastInputSentAt < 50) return
+    lastInputSentAt = now
+    void broadcastRoomEvent(multiplayerChannel, 'input', createOnlineInput()).catch(reportNetworkError)
+  }
+
+  function sendOnlineSnapshot(event: 'start' | 'state') {
+    if (multiplayerRole !== 'host' || !multiplayerChannel) return
+    void broadcastRoomEvent(multiplayerChannel, event, {
+      player_id: multiplayerUserId,
+      snapshot: getGameSnapshot(),
+    }).catch(reportNetworkError)
+  }
+
+  async function startOnlineGame() {
+    if (!multiplayerRoom || multiplayerRole !== 'host' || !opponentConnected) {
+      multiplayerError = 'Wait for your opponent to connect before starting.'
+      return
+    }
+
+    multiplayerBusy = true
+    multiplayerError = ''
+    try {
+      await startRoom(multiplayerRoom.id)
+      initializeGame()
+      sendOnlineSnapshot('start')
+      multiplayerMessage = 'Match started'
+    } catch (error) {
+      multiplayerError = getErrorMessage(error)
+    } finally {
+      multiplayerBusy = false
+    }
+  }
 
   // ── Audio ──────────────────────────────────────────
   function initAudio() {
@@ -559,9 +957,15 @@
 
     for (const p of paddles) {
       const idx = paddles.indexOf(p)
-      const useMouse = (idx === 0 && leftMouseMode) || (idx === 1 && rightMouseMode)
+      const remotePaddle = gameMode === 'online' && multiplayerRole === 'host' && idx === 1
+      const useMouse = idx === 0 ? leftMouseMode : gameMode !== 'online' && rightMouseMode
 
-      if (gameMode === 'bot' && idx === 1) {
+      if (remotePaddle && typeof remoteInput.mouse_y === 'number' && Date.now() - remoteInput.receivedAt < 300) {
+        const targetY = remoteInput.mouse_y - p.h / 2
+        const diff = targetY - p.y
+        p.vy = Math.max(-maxSpeed, Math.min(maxSpeed, diff * 0.25))
+        p.vx *= friction
+      } else if (gameMode === 'bot' && idx === 1) {
         const botSpeed = botDifficulty === 'easy' ? 3.0 : botDifficulty === 'medium' ? 4.5 : 6.5
         const botError = botDifficulty === 'easy' ? 120 : botDifficulty === 'medium' ? 75 : 30
         const reactX = botDifficulty === 'easy' ? CANVAS_W * 0.65 : botDifficulty === 'medium' ? CANVAS_W * 0.55 : CANVAS_W * 0.5
@@ -596,10 +1000,17 @@
       } else {
         // Keyboard: acceleration-based
         let ax = 0, ay = 0
-        if (keys.has(p.up)) ay -= accel
-        if (keys.has(p.down)) ay += accel
-        if (keys.has(p.left)) ax -= accel
-        if (keys.has(p.right)) ax += accel
+        if (remotePaddle) {
+          if (Date.now() - remoteInput.receivedAt < 300) {
+            ax = remoteInput.x * accel
+            ay = remoteInput.y * accel
+          }
+        } else {
+          if (keys.has(p.up)) ay -= accel
+          if (keys.has(p.down)) ay += accel
+          if (keys.has(p.left)) ax -= accel
+          if (keys.has(p.right)) ax += accel
+        }
 
         p.vx += ax
         p.vy += ay
@@ -631,6 +1042,9 @@
       gameState = 'gameover'
       winner = team
       playSound(500, 0.5, 'sine', 0.12)
+      if (gameMode === 'online' && multiplayerRole === 'host') {
+        sendOnlineSnapshot('state')
+      }
       return
     }
 
@@ -820,7 +1234,22 @@
 
   // ── Game loop ──────────────────────────────────────
   function gameLoop() {
-    if (gameState === 'playing') update()
+    if (gameState === 'playing' && (gameMode !== 'online' || opponentConnected)) {
+      if (gameMode === 'online' && multiplayerRole === 'guest') {
+        sendOnlineInput()
+      } else {
+        update()
+        const now = Date.now()
+        if (
+          gameMode === 'online'
+          && multiplayerRole === 'host'
+          && now - lastSnapshotSentAt >= 50
+        ) {
+          lastSnapshotSentAt = now
+          sendOnlineSnapshot('state')
+        }
+      }
+    }
     draw()
     animationId = requestAnimationFrame(gameLoop)
   }
@@ -835,10 +1264,12 @@
     const key = e.key.toLowerCase()
     if (PREVENT_KEYS.has(key)) e.preventDefault()
     keys.add(key)
+    if (gameMode === 'online' && multiplayerRole === 'guest') sendOnlineInput(true)
   }
 
   function handleKeyUp(e: KeyboardEvent) {
     keys.delete(e.key.toLowerCase())
+    if (gameMode === 'online' && multiplayerRole === 'guest') sendOnlineInput(true)
   }
 
   function handleMouseMove(e: MouseEvent) {
@@ -850,10 +1281,19 @@
 
   function handleMouseLeave() {
     mouseInside = false
+    if (gameMode === 'online' && multiplayerRole === 'guest') sendOnlineInput(true)
   }
 
   // ── Lifecycle ──────────────────────────────────────
   function startGame() {
+    if (gameMode === 'online') {
+      void startOnlineGame()
+      return
+    }
+    initializeGame()
+  }
+
+  function initializeGame() {
     initAudio()
     scores = [0, 0]
     rallyCount = 0
@@ -870,6 +1310,8 @@
     curveTimer = 0
     servingDirection = Math.random() < 0.5 ? -1 : 1
     serveDelay = SERVE_DELAY_FRAMES
+    keys.clear()
+    lastSnapshotSentAt = 0
     savedProgress = null
     gameState = 'playing'
   }
@@ -938,6 +1380,9 @@
       window.removeEventListener('beforeunload', saveState)
       canvas.removeEventListener('mousemove', handleMouseMove)
       canvas.removeEventListener('mouseleave', handleMouseLeave)
+      if (multiplayerChannel && supabase) {
+        void supabase.removeChannel(multiplayerChannel)
+      }
     }
   })
 </script>
@@ -947,7 +1392,7 @@
     <h1 class="game-title">Table Tennis 1v1</h1>
     <div class="scoreboard">
       <div class="score-pill team-left" class:active={gameState === 'playing'}>
-        <span class="team-label">Blue</span>
+        <span class="team-label">{gameMode === 'online' ? hostDisplayName.slice(0, 12) || 'Blue' : 'Blue'}</span>
         <span class="score-num">{scores[0]}</span>
       </div>
       <div class="rally-display">
@@ -956,7 +1401,9 @@
       </div>
       <div class="score-pill team-right" class:active={gameState === 'playing'}>
         <span class="score-num">{scores[1]}</span>
-        <span class="team-label">{gameMode === 'bot' ? 'Bot' : 'Orange'}</span>
+        <span class="team-label">
+          {gameMode === 'bot' ? 'Bot' : gameMode === 'online' ? guestDisplayName.slice(0, 12) || 'Orange' : 'Orange'}
+        </span>
       </div>
     </div>
   </header>
@@ -969,15 +1416,30 @@
       class="game-canvas"
     ></canvas>
 
+    {#if gameMode === 'online' && gameState === 'playing'}
+      <div class="connection-banner" class:connection-lost={!opponentConnected}>
+        <span>{multiplayerError || (opponentConnected ? 'Online match' : 'Opponent disconnected. Waiting to reconnect…')}</span>
+        {#if !opponentConnected && multiplayerRole === 'host'}
+          <button onclick={() => gameState = 'menu'}>Room lobby</button>
+        {:else}
+          <button onclick={leaveOnlineRoom} disabled={multiplayerBusy}>Leave match</button>
+        {/if}
+      </div>
+    {/if}
+
     {#if gameState === 'menu'}
       <div class="overlay">
         <div class="overlay-card">
           <h2>One on One</h2>
           <p class="subtitle">First to {WINNING_SCORE} points wins</p>
+          {#if multiplayerError && gameMode !== 'online'}
+            <p class="save-error">{multiplayerError}</p>
+          {/if}
 
           <div class="mode-selector">
-            <button class="mode-btn" class:active={gameMode === '2p'} onclick={() => gameMode = '2p'}>2 Players</button>
-            <button class="mode-btn" class:active={gameMode === 'bot'} onclick={() => gameMode = 'bot'}>vs Bot</button>
+            <button class="mode-btn" class:active={gameMode === '2p'} disabled={!!multiplayerRoom} onclick={() => gameMode = '2p'}>2 Players</button>
+            <button class="mode-btn" class:active={gameMode === 'bot'} disabled={!!multiplayerRoom} onclick={() => gameMode = 'bot'}>vs Bot</button>
+            <button class="mode-btn" class:active={gameMode === 'online'} disabled={!!multiplayerRoom} onclick={() => gameMode = 'online'}>Online</button>
           </div>
 
           {#if gameMode === 'bot'}
@@ -989,47 +1451,110 @@
             </div>
           {/if}
 
-          <div class="controls-grid">
-            <div class="team-controls">
-              <h3 class="team-heading left">Blue (Left)</h3>
-              <div class="player-row">
-                <span class="player-name">Move</span>
-                <div class="keys">
-                  <span class="key">W</span>
-                  <span class="key">A</span>
-                  <span class="key">S</span>
-                  <span class="key">D</span>
+          {#if gameMode === 'online'}
+            <div class="online-panel">
+              <input
+                class="name-input"
+                type="text"
+                maxlength="24"
+                placeholder="Your nickname"
+                bind:value={playerName}
+                disabled={!!multiplayerRoom}
+                aria-label="Your nickname"
+              />
+              {#if !multiplayerRoom}
+                <button class="resume-btn" onclick={createOnlineRoom} disabled={multiplayerBusy}>
+                  {multiplayerBusy ? 'Creating room...' : 'Create private room'}
+                </button>
+                <div class="join-room-row">
+                  <input
+                    class="name-input room-code-input"
+                    type="text"
+                    maxlength="8"
+                    placeholder="Room code"
+                    bind:value={roomCodeToJoin}
+                    oninput={() => roomCodeToJoin = roomCodeToJoin.toUpperCase()}
+                    aria-label="Room code"
+                  />
+                  <button class="resume-btn" onclick={joinOnlineRoom} disabled={multiplayerBusy}>
+                    {multiplayerBusy ? 'Joining...' : 'Join'}
+                  </button>
                 </div>
-              </div>
-              <label class="toggle-row">
-                <input type="checkbox" bind:checked={leftMouseMode} />
-                <span>Mouse control</span>
-              </label>
+                <p class="bot-info">Create a room and share its code. Players join as guests; no account is needed.</p>
+              {:else}
+                <p class="room-code-label">Share this room code with your opponent</p>
+                <div class="room-code">{multiplayerRoom.code}</div>
+                <p class="bot-info">
+                  {multiplayerRole === 'host' ? 'You are Blue. Use W A S D.' : 'You are Orange. Use the arrow keys.'}
+                </p>
+                <label class="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={multiplayerRole === 'host' ? leftMouseMode : rightMouseMode}
+                    onchange={(event) => {
+                      if (multiplayerRole === 'host') leftMouseMode = event.currentTarget.checked
+                      else rightMouseMode = event.currentTarget.checked
+                    }}
+                  />
+                  <span>Mouse control for your paddle</span>
+                </label>
+                <p class="room-status" class:connected={opponentConnected}>
+                  {multiplayerMessage || 'Waiting for opponent to connect'}
+                </p>
+                {#if multiplayerRole === 'host'}
+                  <button class="start-btn" onclick={startGame} disabled={!opponentConnected || multiplayerBusy}>
+                    {multiplayerBusy ? 'Starting...' : 'Start Online Match'}
+                  </button>
+                {:else}
+                  <p class="bot-info">Waiting for the room host to start the match.</p>
+                {/if}
+                <button class="resume-btn" onclick={leaveOnlineRoom} disabled={multiplayerBusy}>Leave room</button>
+              {/if}
+              {#if multiplayerError}<p class="save-error">{multiplayerError}</p>{/if}
             </div>
-            {#if gameMode === '2p'}
+          {:else}
+            <div class="controls-grid">
               <div class="team-controls">
-                <h3 class="team-heading right">Orange (Right)</h3>
+                <h3 class="team-heading left">Blue (Left)</h3>
                 <div class="player-row">
                   <span class="player-name">Move</span>
                   <div class="keys">
-                    <span class="key">&#8593;</span>
-                    <span class="key">&#8592;</span>
-                    <span class="key">&#8595;</span>
-                    <span class="key">&#8594;</span>
+                    <span class="key">W</span>
+                    <span class="key">A</span>
+                    <span class="key">S</span>
+                    <span class="key">D</span>
                   </div>
                 </div>
                 <label class="toggle-row">
-                  <input type="checkbox" bind:checked={rightMouseMode} />
+                  <input type="checkbox" bind:checked={leftMouseMode} />
                   <span>Mouse control</span>
                 </label>
               </div>
-            {:else}
-              <div class="team-controls">
-                <h3 class="team-heading right">Orange (Bot)</h3>
-                <p class="bot-info">{botDifficulty === 'easy' ? 'Casual' : botDifficulty === 'medium' ? 'Skilled' : 'Ruthless'} AI opponent</p>
-              </div>
-            {/if}
-          </div>
+              {#if gameMode === '2p'}
+                <div class="team-controls">
+                  <h3 class="team-heading right">Orange (Right)</h3>
+                  <div class="player-row">
+                    <span class="player-name">Move</span>
+                    <div class="keys">
+                      <span class="key">&#8593;</span>
+                      <span class="key">&#8592;</span>
+                      <span class="key">&#8595;</span>
+                      <span class="key">&#8594;</span>
+                    </div>
+                  </div>
+                  <label class="toggle-row">
+                    <input type="checkbox" bind:checked={rightMouseMode} />
+                    <span>Mouse control</span>
+                  </label>
+                </div>
+              {:else}
+                <div class="team-controls">
+                  <h3 class="team-heading right">Orange (Bot)</h3>
+                  <p class="bot-info">{botDifficulty === 'easy' ? 'Casual' : botDifficulty === 'medium' ? 'Skilled' : 'Ruthless'} AI opponent</p>
+                </div>
+              {/if}
+            </div>
+          {/if}
 
           <div class="rule-note">
             <strong>Tip:</strong> Move your paddle freely in your half. Hit the ball with the edge of your paddle to angle the shot. Your paddle's movement adds spin to the ball. Watch for glowing power-ups that appear on the table every few hits!
@@ -1041,8 +1566,10 @@
             <div class="gadget-item"><span class="gadget-icon" style="color:#e879f9">&#9737;</span> Curve Ball</div>
           </div>
 
-          <button class="start-btn" onclick={startGame}>{gameMode === 'bot' ? 'Start vs Bot' : 'Start Match'}</button>
-          {#if savedProgress}
+          {#if gameMode !== 'online'}
+            <button class="start-btn" onclick={startGame}>{gameMode === 'bot' ? 'Start vs Bot' : 'Start Match'}</button>
+          {/if}
+          {#if savedProgress && gameMode !== 'online'}
             <button class="resume-btn" onclick={resumeSaved}>Resume Saved Match ({savedProgress.scores[0]}–{savedProgress.scores[1]})</button>
           {/if}
           <button class="resume-btn" onclick={async () => { await loadLeaderboard(); gameState = 'leaderboard' }}>View Leaderboard</button>
@@ -1059,7 +1586,8 @@
           <p class="final-score">{scores[0]} &ndash; {scores[1]}</p>
           <p class="match-detail">Longest rally: {maxRally}</p>
 
-          {#if !matchSaved}
+          {#if gameMode !== 'online' || multiplayerRole === 'host'}
+            {#if !matchSaved}
             <div class="save-section">
               <input
                 class="name-input"
@@ -1074,13 +1602,26 @@
               </button>
               {#if saveError}<p class="save-error">{saveError}</p>{/if}
             </div>
+            {:else}
+              <p class="saved-confirm">Score saved to leaderboard!</p>
+            {/if}
           {:else}
-            <p class="saved-confirm">Score saved to leaderboard!</p>
+            <p class="bot-info">The room host can save this match to the leaderboard.</p>
           {/if}
 
-          <button class="start-btn" onclick={startGame}>Play Again</button>
+          {#if gameMode !== 'online' || multiplayerRole === 'host'}
+            <button class="start-btn" onclick={startGame} disabled={gameMode === 'online' && (!opponentConnected || multiplayerBusy)}>
+              {multiplayerBusy ? 'Starting...' : 'Play Again'}
+            </button>
+          {:else}
+            <p class="bot-info">Waiting for the host to start a rematch.</p>
+          {/if}
           <button class="resume-btn" onclick={async () => { await loadLeaderboard(); gameState = 'leaderboard' }}>View Leaderboard</button>
-          <button class="resume-btn" onclick={clearProgress}>Clear Saved Progress</button>
+          {#if gameMode === 'online'}
+            <button class="resume-btn" onclick={leaveOnlineRoom} disabled={multiplayerBusy}>Leave online room</button>
+          {:else}
+            <button class="resume-btn" onclick={clearProgress}>Clear Saved Progress</button>
+          {/if}
         </div>
       </div>
     {/if}
@@ -1093,6 +1634,8 @@
 
           {#if loadingLeaderboard}
             <p class="empty-state">Loading...</p>
+          {:else if leaderboardError}
+            <p class="save-error">{leaderboardError}</p>
           {:else if leaderboard.length === 0}
             <p class="empty-state">No matches recorded yet. Be the first!</p>
           {:else}
@@ -1125,12 +1668,14 @@
     <div class="legend-team left">
       <span class="legend-dot" style="background: {LEFT_COLOR}"></span>
       <span class="legend-labels">
-        {leftMouseMode ? 'Mouse' : 'W A S D'}
+        {gameMode === 'online' ? multiplayerRole === 'host' ? 'You' : 'Host' : leftMouseMode ? 'Mouse' : 'W A S D'}
       </span>
     </div>
     <div class="legend-team right">
       <span class="legend-labels">
-        {gameMode === 'bot' ? 'Bot' : rightMouseMode ? 'Mouse' : '&#8593; &#8592; &#8595; &#8594;'}
+        {gameMode === 'online'
+          ? multiplayerRole === 'host' ? 'Opponent' : 'You'
+          : gameMode === 'bot' ? 'Bot' : rightMouseMode ? 'Mouse' : '&#8593; &#8592; &#8595; &#8594;'}
       </span>
       <span class="legend-dot" style="background: {RIGHT_COLOR}"></span>
     </div>
@@ -1241,17 +1786,57 @@
     position: absolute;
     inset: 0;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
     background: rgba(10, 11, 20, 0.82);
     backdrop-filter: blur(6px);
     padding: 20px;
+    overflow-y: auto;
   }
 
+  .connection-banner {
+    position: absolute;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100% - 24px);
+    padding: 8px 14px;
+    border: 1px solid rgba(251, 191, 36, 0.4);
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.9);
+    color: #fbbf24;
+    font-size: 13px;
+    text-align: center;
+  }
+
+  .connection-banner.connection-lost {
+    border-color: rgba(251, 191, 36, 0.4);
+    color: #fbbf24;
+  }
+
+  .connection-banner button {
+    padding: 5px 9px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 6px;
+    background: transparent;
+    color: #e8eaf0;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .connection-banner button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
   .overlay-card {
     text-align: center;
     max-width: 520px;
     width: 100%;
+    margin: auto 0;
   }
 
   .overlay-card h2 {
@@ -1286,6 +1871,74 @@
     grid-template-columns: 1fr 1fr;
     gap: 24px;
     margin-bottom: 20px;
+  }
+
+  .online-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+
+  .online-panel .name-input {
+    margin: 0;
+  }
+
+  .join-room-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 360px;
+  }
+
+  .join-room-row .room-code-input {
+    flex: 1;
+    min-width: 0;
+    text-transform: uppercase;
+  }
+
+  .join-room-row .resume-btn {
+    margin: 0;
+    padding: 10px 20px;
+  }
+
+  .room-code-label {
+    margin: 8px 0 0;
+    color: #9ca3af;
+    font-size: 14px;
+  }
+
+  .room-code {
+    padding: 8px 18px;
+    border: 1px solid rgba(59, 180, 247, 0.35);
+    border-radius: 10px;
+    background: rgba(59, 180, 247, 0.08);
+    color: #e8eaf0;
+    font-family: ui-monospace, monospace;
+    font-size: 25px;
+    font-weight: 700;
+    letter-spacing: 5px;
+  }
+
+  .room-status {
+    margin: 2px 0;
+    color: #fbbf24;
+    font-size: 14px;
+  }
+
+  .room-status.connected {
+    color: #22c55e;
+  }
+
+  .mode-btn:disabled,
+  .start-btn:disabled,
+  .resume-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+    transform: none;
+    box-shadow: none;
   }
 
   @media (max-width: 560px) {
